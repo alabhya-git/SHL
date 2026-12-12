@@ -95,7 +95,7 @@ async def chat_json(system: str, user: str, max_tokens: int = 900, timeout: floa
             try:
                 return parse_json_object(text, required)
             except LLMError:
-                log.warning("unparseable reply: finish=%s len=%d head=%.80r", choice.get("finish_reason"), len(text), text)
+                log.warning("unparseable reply: finish=%s len=%d", choice.get("finish_reason"), len(text))
                 raise
         except (httpx.HTTPError, KeyError, ValueError, LLMError) as exc:
             last = exc

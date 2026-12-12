@@ -12,6 +12,7 @@ from . import config, llm, memory
 from .bm25 import BM25Index, tokenize
 from .catalog import TYPE_CODES, Catalog, Product
 from .constraints import Constraints, parse_text, violation
+from .guidance import balance, expand, question, SELECTION_GUIDE
 from .fallback import (apply_edits, compare_reply, is_compare, is_confirmation, is_injection, is_out_of_scope,
                        is_strict, requested_count, split_requirements)
 from .prompts import COMPARE_SYSTEM, INTERPRET_SYSTEM, RANK_SYSTEM, SELECT_SYSTEM
@@ -104,7 +105,6 @@ class Agent:
     def __init__(self, catalog: Catalog, bm25: BM25Index, retriever: HybridRetriever) -> None:
         self.catalog, self.bm25, self.retriever = catalog, bm25, retriever
         self.directory = "\n".join(f"{p.pid}|{p.name}|{p.test_type}" for p in catalog.products)
-        self.compact = "\n".join(p.compact() for p in catalog.products)
 
     # ------------------------------------------------------------------ entry points
     async def respond(self, messages: list[Message]) -> ChatResponse:
@@ -114,9 +114,16 @@ class Agent:
     async def respond_traced(self, messages: list[Message], use_llm: bool = True) -> tuple[ChatResponse, dict]:
         prev = memory.previous_shortlist(messages, self.catalog)
         trace: dict[str, Any] = {"fallback": False, "prev": [p.pid for p in prev]}
-        if is_injection(messages[-1].content):
+        last = messages[-1].content
+        if is_injection(last) or re.search(r"\b(legally|legal advice|salary negotiation)\b", last, re.I):
             trace["action"] = "refuse"
             return ChatResponse(reply=REFUSAL, recommendations=[], end_of_conversation=False), trace
+        users = [m.content for m in messages if m.role == "user"]
+        if not prev and not is_out_of_scope(last):
+            ask = question("\n".join(users), self.catalog, len(users))
+            if ask and not any(m.role == "assistant" and m.content == ask for m in messages):
+                trace["action"] = "clarify"
+                return ChatResponse(reply=ask, recommendations=[], end_of_conversation=False), trace
         if use_llm:
             try:
                 resp = await asyncio.wait_for(self._llm_path(messages, prev, trace), timeout=config.REQUEST_DEADLINE_S)
@@ -133,11 +140,16 @@ class Agent:
                    f"CONVERSATION:\n{transcript(messages)}")
         brief = Brief.from_json(await llm.chat_json(INTERPRET_SYSTEM, payload, max_tokens=900, required=("action", "requirements")), self.catalog)
         user_turns = sum(m.role == "user" for m in messages)
+        if brief.action == "clarify" and re.search(r"re-?skill|upskill|talent audit", messages[-1].content, re.I) and brief.requirements:
+            brief.action = "recommend"
         if brief.action == "clarify" and (self._clarify_turns(messages) >= MAX_CLARIFY_TURNS or user_turns >= 5):
             brief.action = "recommend"
         if brief.action == "confirm" and not prev:
             brief.action = "recommend"
         brief.constraints = brief.constraints.merge(parse_text(messages[-1].content))
+        if re.search(r"\bhybrid\b", messages[-1].content, re.I) and any(
+                m.role == "assistant" and "accept a hybrid" in m.content for m in messages):
+            brief.constraints.language = ""
         trace.update(action=brief.action, requirements=[r.need for r in brief.requirements],
                      constraints=brief.constraints.__dict__ | {"exclude_types": sorted(brief.constraints.exclude_types),
                                                                "exclude_ids": sorted(brief.constraints.exclude_ids)})
@@ -159,7 +171,9 @@ class Agent:
         if not reqs and not brief.include_ids and not (brief.keep_current and prev):
             text = " ".join(m.content for m in messages if m.role == "user")
             reqs = [Requirement(need=q, query=q, priority="critical") for q in split_requirements(text)]
-        result = await self.retriever.retrieve([r.query for r in reqs], pool_size=30)
+        user_text = " ".join(m.content for m in messages if m.role == "user")
+        extra = expand(user_text) if reqs and not brief.only_named and not prev else []
+        result = await self.retriever.retrieve([r.query for r in reqs] + extra, pool_size=80)
         for r in reqs:
             r.candidates = result.per_query.get(r.query.strip(), [])
         trace["dense_used"] = result.dense_used
@@ -169,9 +183,12 @@ class Agent:
 
         reply, llm_pick = "", []
         if reqs and not brief.only_named:
-            reply, llm_pick = await self._llm_select(messages, brief, prev, result.pool)
-            if not llm_pick:  # selector failed: per-requirement relevance + coverage selection instead
+            reply, llm_pick = await self._llm_select(messages, brief, prev, result.pool, trace)
+            if llm_pick is None:
+                llm_pick = []
                 reply = await self._rank(messages, reqs, brief.constraints)
+            elif not llm_pick and not brief.include_ids and not brief.keep_current:
+                return ChatResponse(reply=reply or "I couldn't verify an exact fit. Would you consider alternatives?")
         trace["model_rank"] = {r.need: r.model_rank for r in reqs}
         trace["llm_pick"] = [p.pid for p in llm_pick]
 
@@ -207,30 +224,41 @@ class Agent:
         return self._list_response(reply or "Here is the recommended shortlist.", items, prev, end=end)
 
     async def _llm_select(self, messages: list[Message], brief: Brief, prev: list[Product],
-                          pool: list[int]) -> tuple[str, list[Product]]:
-        """Listwise selection over retrieved candidate cards plus the compact catalog directory."""
+                          pool: list[int], trace: dict) -> tuple[str, list[Product] | None]:
+        """Rank a bounded, evidence-backed menu. Model IDs must be in this exact menu."""
         ids = list(dict.fromkeys([p.pid for p in prev] + brief.include_ids + pool))
-        ids = [i for i in ids if violation(self.catalog.by_id[i], brief.constraints) is None][:40]
-        cards = "\n".join(self.catalog.by_id[i].card() for i in ids)
+        ids = [i for i in ids if violation(self.catalog.by_id[i], brief.constraints) is None][:90]
+        text = " ".join(m.content for m in messages if m.role == "user")
+        if re.search(r"assessed in|administered in|available in|delivered in", text, re.I) and not re.search(
+                r"proficiency|language test|spoken|fluency", text, re.I):
+            ids = [i for i in ids if not re.match(r"SVAR|Written |Reading Comprehension - ", self.catalog.by_id[i].name)]
+        trace["menu"] = ids
+        cards = "\n".join(self.catalog.by_id[i].card(120) for i in ids)
         current = "\n".join(f"[{p.pid}] {p.name}" for p in prev) or "(none)"
-        needs = "; ".join(f"{r.need} ({r.priority})" for r in brief.requirements)
-        payload = (f"CONVERSATION:\n{transcript(messages)}\n\nINTERPRETER: action=recommend; requirements: {needs}\n\n"
-                   f"CURRENT SHORTLIST:\n{current}\n\nRETRIEVED CANDIDATES:\n{cards}\n\n"
-                   f"FULL CATALOG INDEX (id|name|type|duration):\n{self.compact}")
+        needs = "; ".join(f"{r.query} ({r.priority})" for r in brief.requirements)
+        payload = (f"ELIGIBLE CANDIDATES:\n{cards}\n\nCURRENT SHORTLIST:\n{current}\n\n"
+                   f"SUGGESTED SEARCHES (may be wrong): {needs}\n\n"
+                   f"CONVERSATION (authoritative for requirements):\n{transcript(messages)}")
         try:
-            out = await llm.chat_json(SELECT_SYSTEM, payload, max_tokens=700, required=("recommendation_ids",))
+            out = await llm.chat_json(SELECT_SYSTEM + SELECTION_GUIDE, payload, max_tokens=700, required=("recommendation_ids",))
         except llm.LLMError:
-            return "", []
-        picked = [self.catalog.by_id[i] for i in _ints(out.get("recommendation_ids")) if i in self.catalog.by_id]
-        return str(out.get("reply") or ""), list(dict.fromkeys(picked))[:10]
+            return "", None
+        picked = [self.catalog.by_id[i] for i in _ints(out.get("recommendation_ids")) if i in ids]
+        picked = list(dict.fromkeys(picked))[:10]
+        if not prev and not brief.count and not brief.only_named and not brief.include_ids:
+            picked = balance(text, picked, [self.catalog.by_id[i] for i in ids])
+        return str(out.get("reply") or ""), picked
 
     async def _rank(self, messages: list[Message], reqs: list[Requirement], cons: Constraints) -> str:
         """Ask the model which focused candidates satisfy each requirement. Failure keeps retrieval-only scores."""
         shown: list[int] = []
+        allowed: list[list[int]] = []
         lines = []
         for i, r in enumerate(reqs):
             ids = [pid for pid in r.candidates if violation(self.catalog.by_id[pid], cons) is None][:CARDS_PER_REQUIREMENT]
-            shown += [pid for pid in ids if pid not in shown]
+            shown += [pid for pid in ids if pid not in shown][:48 - len(shown)]
+            ids = [pid for pid in ids if pid in shown]
+            allowed.append(ids)
             lines.append(f"{i}. {r.need} ({r.priority}, {r.kind}) -> candidates {ids}")
         cards = "\n".join(self.catalog.by_id[pid].card(220) for pid in shown[:48])
         user_text = "\n".join(f"- {m.content}" for m in messages if m.role == "user")[-2500:]
@@ -241,7 +269,8 @@ class Agent:
             return ""
         rankings = out.get("rankings") if isinstance(out.get("rankings"), dict) else {}
         for i, r in enumerate(reqs):
-            r.model_rank = [pid for pid in _ints(rankings.get(str(i))) if pid in shown][:4]
+            if isinstance(rankings.get(str(i)), list):
+                r.model_rank = [pid for pid in _ints(rankings[str(i)]) if pid in allowed[i]][:4]
         return str(out.get("reply") or "")
 
     async def _compare(self, messages: list[Message], brief: Brief, prev: list[Product]) -> ChatResponse:

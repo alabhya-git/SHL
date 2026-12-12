@@ -73,7 +73,7 @@ class HybridRetriever:
             return None
 
     async def retrieve(self, queries: list[str], pool_size: int = 30) -> RetrievalResult:
-        queries = list(dict.fromkeys(q.strip() for q in queries if q and q.strip()))[:8]
+        queries = list(dict.fromkeys(q.strip() for q in queries if q and q.strip()))[:16]
         if not queries:
             return RetrievalResult([], {}, False)
         dense = await self._dense_hits(queries)

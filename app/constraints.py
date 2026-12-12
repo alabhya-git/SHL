@@ -35,7 +35,8 @@ class Constraints:
 
     def merge(self, other: "Constraints") -> "Constraints":
         """Combine two constraint sets, keeping the stricter value of each field."""
-        pick = lambda a, b: min(x for x in (a, b) if x is not None) if (a or b) else None  # noqa: E731
+        def pick(a, b):
+            return b if a is None else a if b is None else min(a, b)
         return Constraints(
             max_each=pick(self.max_each, other.max_each),
             max_total=pick(self.max_total, other.max_total),
@@ -54,8 +55,8 @@ def violation(p: Product, c: Constraints) -> str | None:
         return "excluded test type"
     if c.max_each is not None and (p.duration_min is None or p.duration_min > c.max_each):
         return "duration unknown or over limit"
-    if c.language and p.languages and not any(c.language.lower() in lang.lower() for lang in p.languages):
-        return f"not available in {c.language}"
+    if c.language and not any(c.language.lower() in lang.lower() for lang in p.languages):
+        return f"not verified in {c.language}"
     return None
 
 
@@ -64,6 +65,8 @@ def parse_text(text: str) -> Constraints:
     c = Constraints()
     for m in _MAX_MIN.finditer(text):
         minutes, tail = int(m.group(1)), m.group(2).lower()
+        if re.match(r"under|less than|below|<(?![=])", m.group(), re.I):
+            minutes -= 1
         before = text[max(0, m.start() - 25): m.start()].lower()
         if "total" in tail or "total" in before or "overall" in tail or "altogether" in tail:
             c.max_total = minutes if c.max_total is None else min(c.max_total, minutes)

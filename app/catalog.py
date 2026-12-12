@@ -69,7 +69,7 @@ class Product:
 
 def _parse_duration(raw: str) -> int | None:
     m = _DURATION_RE.search(raw or "")
-    return int(m.group(1)) if m else None
+    return (int(m.group(1)) or None) if m else None
 
 
 @dataclass

@@ -92,14 +92,14 @@ async def run_case(path: Path, mode: str) -> dict:
 
     cands = trace_at_commit.get("candidates", {})
     lists = list(cands.values())
-    union = {pid for lst in lists for pid in lst}
+    menu = trace_at_commit.get("menu")
     url_of = lambda ids: [catalog.by_id[i].url for i in ids]  # noqa: E731
     stages = {}
     for u in case["last"]:
         pid = catalog.by_url[u].pid
         if u in commit[:5]:
             stages[catalog.by_url[u].name] = f"hit@{commit.index(u) + 1}"
-        elif pid not in union and lists:
+        elif menu is not None and pid not in menu:
             stages[catalog.by_url[u].name] = "retrieval"
         else:
             stages[catalog.by_url[u].name] = "ranking" + (f" (pos {commit.index(u) + 1})" if u in commit else "")
@@ -110,6 +110,7 @@ async def run_case(path: Path, mode: str) -> dict:
         "candidates": {k: [catalog.by_id[i].name for i in v[:8]] for k, v in cands.items()},
         "final": [catalog.by_url[u].name for u in commit],
         "recall_first": recall(commit, case["first"]), "recall_final": recall(commit, case["last"]),
+        "menu_recall_final": recall(url_of(menu), case["last"], len(menu)) if menu is not None else None,
         "cand_recall24_final": recall(url_of(round_robin(lists, 24)), case["last"], 24),
         "cand_recall30_final": recall(url_of(round_robin(lists, 30)), case["last"], 30),
         "stages": stages, "latencies": latencies,
@@ -142,8 +143,11 @@ async def main() -> None:
             print("       missed:", misses)
     lats = sorted(x for r in results for x in r["latencies"])
     stages = [v.split(" ")[0] for r in results for v in r["stages"].values() if not v.startswith("hit")]
+    menus = [r["menu_recall_final"] for r in results if r["menu_recall_final"] is not None]
     summary = {
         "mode": args.mode,
+        "menu_cases": len(menus),
+        "mean_menu_recall_final": round(statistics.mean(menus), 4) if menus else None,
         "mean_recall_first": round(statistics.mean(r["recall_first"] for r in results), 4),
         "mean_recall_final": round(statistics.mean(r["recall_final"] for r in results), 4),
         "mean_cand_recall24_final": round(statistics.mean(r["cand_recall24_final"] for r in results), 4),

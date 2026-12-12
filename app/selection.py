@@ -25,14 +25,16 @@ class Requirement:
     priority: str = "important"
     kind: str = "skill"
     candidates: list[int] = field(default_factory=list)   # fused retrieval order
-    model_rank: list[int] = field(default_factory=list)   # model relevance order (may be empty)
+    model_rank: list[int] | None = None   # None = unavailable, [] = no valid match
 
     def score(self, pid: int) -> float:
         retr = 0.0
         if pid in self.candidates:
             retr = 1.0 / (1.0 + 0.35 * self.candidates.index(pid))
-        if not self.model_rank:
+        if self.model_rank is None:
             return retr
+        if pid not in self.model_rank:
+            return 0.0
         llm = 1.0 / (1.0 + 0.6 * self.model_rank.index(pid)) if pid in self.model_rank else 0.0
         return 0.65 * llm + 0.35 * retr * (1.0 if llm else 0.4)
 
@@ -83,7 +85,7 @@ def select(
         tier_reqs = [r for r in requirements if r.priority == tier]
         if not tier_reqs:
             continue
-        pool = list(dict.fromkeys(pid for r in tier_reqs for pid in (r.model_rank + r.candidates)))
+        pool = list(dict.fromkeys(pid for r in tier_reqs for pid in ((r.model_rank or []) + r.candidates)))
         while len(chosen) < limit:
             best, best_gain = None, 0.0
             for pid in pool:
