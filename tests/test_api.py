@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.bm25 import BM25Index  # noqa: E402
 from app.catalog import load_catalog  # noqa: E402
-from app.llm import parse_json_object, salvage  # noqa: E402
+from app.llm import parse_json_object, repair_truncated  # noqa: E402
 from app.main import app  # noqa: E402
 from app.retrieval import rrf  # noqa: E402
 
@@ -71,5 +71,11 @@ def test_rrf_prefers_consensus() -> None:
 
 def test_json_parsing_and_salvage() -> None:
     assert parse_json_object('prose {"a": 1} more') == {"a": 1}
-    s = salvage('{"recommendation_ids": [3, 7, 1')
-    assert s and s["recommendation_ids"] == [3, 7, 1]
+    # truncated outer object must not degrade to a nested one
+    got = parse_json_object('{"action": "recommend", "requirements": [{"need": "SQL"}, {"need": "Jav', ("action",))
+    assert got["action"] == "recommend" and got["requirements"][0] == {"need": "SQL"}
+    import pytest
+    with pytest.raises(Exception):
+        parse_json_object('{"x": {"rankings": {}}', ("rankings",))
+    s = repair_truncated('{"rankings": {"0": [3, 7], "1": [1')
+    assert s and s["rankings"]["0"] == [3, 7]

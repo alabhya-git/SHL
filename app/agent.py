@@ -1,178 +1,350 @@
-"""Conversation policy: interpret -> retrieve -> select -> validate. Stateless per request."""
+"""Conversation policy: interpret -> retrieve per requirement -> model relevance -> coverage selection
+-> deterministic validation. Stateless: everything is rebuilt from the request's history."""
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import config, llm
+from . import config, llm, memory
 from .bm25 import BM25Index, tokenize
-from .catalog import Catalog, Product
-from .prompts import INTERPRET_SYSTEM, SELECT_SYSTEM
+from .catalog import TYPE_CODES, Catalog, Product
+from .constraints import Constraints, parse_text, violation
+from .fallback import (apply_edits, compare_reply, is_compare, is_confirmation, is_injection, is_out_of_scope,
+                       is_strict, requested_count, split_requirements)
+from .prompts import COMPARE_SYSTEM, INTERPRET_SYSTEM, RANK_SYSTEM, SELECT_SYSTEM
 from .retrieval import HybridRetriever
 from .schemas import ChatResponse, Message, Recommendation
+from .selection import PRIORITY_WEIGHT, Requirement, select
 
 log = logging.getLogger("shl.agent")
 ACTIONS = {"clarify", "recommend", "compare", "confirm", "refuse"}
-MAX_CLARIFY_TURNS = 2
-_LIST_LINE = re.compile(r"^\s*\d+\.\s+(.+?)(?:\s+\(|\s+—|$)", re.M)
-_INJECTION = re.compile(r"ignore (all |any |the )?(previous|prior|above) (instructions|rules)|system prompt|you are now", re.I)
+KINDS = {"skill", "ability", "personality", "situational", "simulation", "language", "safety", "report", "other"}
+MAX_CLARIFY_TURNS = 1
+CARDS_PER_REQUIREMENT = 8
+_URL = re.compile(r"https?://[^\s<>\"')\]]+")
+REFUSAL = ("I can only help with choosing and comparing SHL assessments from the catalog, so I can't advise on "
+           "that. Happy to continue with your assessment shortlist.")
+
+
+def _ints(v: Any) -> list[int]:
+    out = []
+    for x in v if isinstance(v, list) else []:
+        try:
+            out.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _num(v: Any) -> int | None:
+    try:
+        n = int(v)
+        return n if 0 < n <= 600 else None
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
 class Brief:
     action: str = "recommend"
     question: str = ""
-    queries: list[str] = field(default_factory=list)
-    mentioned: list[str] = field(default_factory=list)
-    excluded: list[str] = field(default_factory=list)
-    constraints: str = ""
+    requirements: list[Requirement] = field(default_factory=list)
+    include_ids: list[int] = field(default_factory=list)
+    exclude_ids: list[int] = field(default_factory=list)
+    keep_current: bool = False
+    constraints: Constraints = field(default_factory=Constraints)
+    count: int | None = None
+    only_named: bool = False
+    unsupported: list[str] = field(default_factory=list)
     finalised: bool = False
 
     @classmethod
-    def from_json(cls, d: dict[str, Any]) -> "Brief":
-        action = str(d.get("action", "recommend")).lower()
-        as_list = lambda v: [str(x) for x in v][:8] if isinstance(v, list) else []  # noqa: E731
+    def from_json(cls, d: dict[str, Any], catalog: Catalog) -> "Brief":
+        action = str(d.get("action", "recommend")).lower().strip()
+        reqs = []
+        for r in d.get("requirements") or []:
+            if not isinstance(r, dict) or not str(r.get("query") or r.get("need") or "").strip():
+                continue
+            pr = str(r.get("priority", "important")).lower()
+            kind = str(r.get("kind", "skill")).lower()
+            reqs.append(Requirement(
+                need=str(r.get("need") or r.get("query"))[:80], query=str(r.get("query") or r.get("need"))[:160],
+                priority=pr if pr in PRIORITY_WEIGHT else "important", kind=kind if kind in KINDS else "other",
+            ))
+        types = {str(t).strip().upper() for t in d.get("exclude_types") or [] if str(t).strip().upper() in TYPE_CODES.values()}
+        valid = lambda ids: [i for i in ids if i in catalog.by_id]  # noqa: E731
+        exclude = valid(_ints(d.get("exclude_ids")))
         return cls(
             action=action if action in ACTIONS else "recommend",
-            question=str(d.get("question") or ""),
-            queries=as_list(d.get("search_queries")),
-            mentioned=as_list(d.get("mentioned_products")),
-            excluded=as_list(d.get("excluded_products")),
-            constraints=str(d.get("constraints") or ""),
+            question=str(d.get("question") or "").strip(),
+            requirements=reqs[:8],
+            include_ids=[i for i in valid(_ints(d.get("include_ids"))) if i not in exclude],
+            exclude_ids=exclude,
+            keep_current=bool(d.get("keep_current")),
+            constraints=Constraints(
+                max_each=_num(d.get("max_minutes_each")), max_total=_num(d.get("max_minutes_total")),
+                language=str(d.get("language") or "").strip(), exclude_types=types, exclude_ids=set(exclude),
+            ),
+            count=_num(d.get("count")),
+            only_named=bool(d.get("only_named")),
+            unsupported=[str(x) for x in d.get("unsupported") or []][:5],
             finalised=bool(d.get("user_finalised")),
         )
 
 
-def transcript(messages: list[Message], max_chars: int = 6000) -> str:
-    lines = [f"[{i + 1}] {m.role.upper()}: {m.content}" for i, m in enumerate(messages)]
-    text = "\n".join(lines)
+def transcript(messages: list[Message], max_chars: int = 7000) -> str:
+    text = "\n".join(f"[{i + 1}] {m.role.upper()}: {m.content}" for i, m in enumerate(messages))
     return text[-max_chars:]
 
 
 class Agent:
     def __init__(self, catalog: Catalog, bm25: BM25Index, retriever: HybridRetriever) -> None:
         self.catalog, self.bm25, self.retriever = catalog, bm25, retriever
-        self.compact_index = "\n".join(p.compact() for p in catalog.products)
+        self.directory = "\n".join(f"{p.pid}|{p.name}|{p.test_type}" for p in catalog.products)
+        self.compact = "\n".join(p.compact() for p in catalog.products)
 
-    # ---------- state recovered from history ----------
-    def previous_shortlist(self, messages: list[Message]) -> list[Product]:
-        for m in reversed(messages):
-            if m.role != "assistant":
-                continue
-            names = [n.strip() for n in _LIST_LINE.findall(m.content)]
-            items = [self.catalog.by_name[n.lower()] for n in names if n.lower() in self.catalog.by_name]
-            if items:
-                return items
-        return []
-
-    @staticmethod
-    def clarify_turns(messages: list[Message]) -> int:
-        return sum(1 for m in messages if m.role == "assistant" and m.content.rstrip().endswith("?"))
-
-    # ---------- main entry ----------
+    # ------------------------------------------------------------------ entry points
     async def respond(self, messages: list[Message]) -> ChatResponse:
-        prev = self.previous_shortlist(messages)
-        try:
-            return await asyncio.wait_for(self._respond_llm(messages, prev), timeout=config.REQUEST_DEADLINE_S)
-        except Exception as exc:
-            log.warning("LLM path failed (%s); using deterministic fallback", type(exc).__name__)
-            return self._fallback(messages, prev)
+        resp, _ = await self.respond_traced(messages)
+        return resp
 
-    async def _respond_llm(self, messages: list[Message], prev: list[Product]) -> ChatResponse:
-        convo = transcript(messages)
-        brief = Brief.from_json(await llm.chat_json(INTERPRET_SYSTEM, convo, max_tokens=500))
-        user_turns = sum(1 for m in messages if m.role == "user")
-        if brief.action == "clarify" and (self.clarify_turns(messages) >= MAX_CLARIFY_TURNS or user_turns >= 4):
-            brief.action = "recommend"
-        if brief.action == "recommend" and not brief.queries:
-            brief.queries = [" ".join(m.content for m in messages if m.role == "user")[-500:]]
-        if brief.action in {"confirm", "compare"} and not prev:
-            brief.action = "recommend" if brief.action == "confirm" else "compare"
-        if brief.action == "clarify":
-            q = brief.question.strip() or "Could you tell me the role and the main skills you want to assess?"
-            return ChatResponse(reply=q, recommendations=[], end_of_conversation=False)
-        if brief.action == "refuse":
-            return ChatResponse(
-                reply="I can only help with selecting and comparing SHL assessments from the catalog, so I can't advise on that. "
-                "Happy to continue with the assessment shortlist.",
-                recommendations=[], end_of_conversation=False,
-            )
-        if brief.action == "confirm" and prev:
-            return ChatResponse(
-                reply="Confirmed. Here is the final shortlist." + self._render(prev),
-                recommendations=self._to_recs(prev), end_of_conversation=True,
-            )
-
-        result = await self.retriever.retrieve(brief.queries + brief.mentioned, pool_size=30)
-        pool_ids = list(dict.fromkeys([p.pid for p in prev] + self._named(brief.mentioned) + result.pool))
-        cards = "\n".join(self.catalog.by_id[i].card() for i in pool_ids[:40])
-        current = "\n".join(f"[{p.pid}] {p.name}" for p in prev) or "(none)"
-        payload = (
-            f"CONVERSATION:\n{convo}\n\nINTERPRETER: {json.dumps(brief.__dict__)}\n\nCURRENT SHORTLIST:\n{current}\n\n"
-            f"RETRIEVED CANDIDATES:\n{cards}\n\nFULL CATALOG INDEX (id|name|type|duration):\n{self.compact_index}"
-        )
-        out = await llm.chat_json(SELECT_SYSTEM, payload, max_tokens=900)
-        items = self._validate(out.get("recommendation_ids"), brief)
-        if brief.action == "compare" and not items:
-            items = prev
-        if brief.action == "recommend" and not items:
-            items = [self.catalog.by_id[i] for i in pool_ids[:5]]
-        reply = str(out.get("reply") or "Here is my recommended shortlist.").strip()
-        end = bool(out.get("end_of_conversation")) and brief.finalised and bool(items)
-        return ChatResponse(reply=reply + self._render(items), recommendations=self._to_recs(items), end_of_conversation=end)
-
-    # ---------- grounding ----------
-    def _named(self, names: list[str]) -> list[int]:
-        ids: list[int] = []
-        for n in names:
-            p = self.catalog.by_name.get(n.lower().strip())
-            if p is None:
-                hits = self.bm25.search(n, top_k=1)
-                p = self.catalog.by_id[hits[0][0]] if hits else None
-            if p:
-                ids.append(p.pid)
-        return ids
-
-    def _validate(self, raw: Any, brief: Brief) -> list[Product]:
-        excluded = {p for p in self._named(brief.excluded)} if brief.excluded else set()
-        items: list[Product] = []
-        for x in raw if isinstance(raw, list) else []:
+    async def respond_traced(self, messages: list[Message], use_llm: bool = True) -> tuple[ChatResponse, dict]:
+        prev = memory.previous_shortlist(messages, self.catalog)
+        trace: dict[str, Any] = {"fallback": False, "prev": [p.pid for p in prev]}
+        if is_injection(messages[-1].content):
+            trace["action"] = "refuse"
+            return ChatResponse(reply=REFUSAL, recommendations=[], end_of_conversation=False), trace
+        if use_llm:
             try:
-                pid = int(x)
-            except (TypeError, ValueError):
-                continue
-            p = self.catalog.by_id.get(pid)
-            if p and p not in items and pid not in excluded:
-                items.append(p)
-        return items[:10]
+                resp = await asyncio.wait_for(self._llm_path(messages, prev, trace), timeout=config.REQUEST_DEADLINE_S)
+                return self._finalise(resp), trace
+            except Exception as exc:
+                log.warning("LLM path failed (%s); deterministic fallback", type(exc).__name__)
+        trace["fallback"] = True
+        return self._finalise(self._fallback(messages, prev, trace)), trace
 
-    @staticmethod
-    def _to_recs(items: list[Product]) -> list[Recommendation]:
-        return [Recommendation(name=p.name, url=p.url, test_type=p.test_type) for p in items[:10]]
+    # ------------------------------------------------------------------ model path
+    async def _llm_path(self, messages: list[Message], prev: list[Product], trace: dict) -> ChatResponse:
+        current = "\n".join(f"{i}. [{p.pid}] {p.name}" for i, p in enumerate(prev, 1)) or "(none)"
+        payload = (f"CATALOG DIRECTORY (id|name|type):\n{self.directory}\n\nCURRENT SHORTLIST:\n{current}\n\n"
+                   f"CONVERSATION:\n{transcript(messages)}")
+        brief = Brief.from_json(await llm.chat_json(INTERPRET_SYSTEM, payload, max_tokens=900, required=("action", "requirements")), self.catalog)
+        user_turns = sum(m.role == "user" for m in messages)
+        if brief.action == "clarify" and (self._clarify_turns(messages) >= MAX_CLARIFY_TURNS or user_turns >= 5):
+            brief.action = "recommend"
+        if brief.action == "confirm" and not prev:
+            brief.action = "recommend"
+        brief.constraints = brief.constraints.merge(parse_text(messages[-1].content))
+        trace.update(action=brief.action, requirements=[r.need for r in brief.requirements],
+                     constraints=brief.constraints.__dict__ | {"exclude_types": sorted(brief.constraints.exclude_types),
+                                                               "exclude_ids": sorted(brief.constraints.exclude_ids)})
 
-    @staticmethod
-    def _render(items: list[Product]) -> str:
+        if brief.action == "refuse":
+            return ChatResponse(reply=REFUSAL, recommendations=[], end_of_conversation=False)
+        if brief.action == "clarify":
+            q = brief.question or "Could you tell me the role and the main skills or behaviours you want to assess?"
+            return ChatResponse(reply=q, recommendations=[], end_of_conversation=False)
+        if brief.action == "confirm":
+            items = [p for p in prev if violation(p, brief.constraints) is None]
+            return self._list_response("Confirmed. This is your final shortlist.", items, prev, end=True)
+        if brief.action == "compare":
+            return await self._compare(messages, brief, prev)
+        return await self._recommend(messages, brief, prev, trace)
+
+    async def _recommend(self, messages: list[Message], brief: Brief, prev: list[Product], trace: dict) -> ChatResponse:
+        reqs = brief.requirements
+        if not reqs and not brief.include_ids and not (brief.keep_current and prev):
+            text = " ".join(m.content for m in messages if m.role == "user")
+            reqs = [Requirement(need=q, query=q, priority="critical") for q in split_requirements(text)]
+        result = await self.retriever.retrieve([r.query for r in reqs], pool_size=30)
+        for r in reqs:
+            r.candidates = result.per_query.get(r.query.strip(), [])
+        trace["dense_used"] = result.dense_used
+        trace["candidates"] = {r.need: r.candidates for r in reqs}
+        trace["queries"] = {r.need: r.query for r in reqs}
+        trace["priorities"] = {r.need: r.priority for r in reqs}
+
+        reply, llm_pick = "", []
+        if reqs and not brief.only_named:
+            reply, llm_pick = await self._llm_select(messages, brief, prev, result.pool)
+            if not llm_pick:  # selector failed: per-requirement relevance + coverage selection instead
+                reply = await self._rank(messages, reqs, brief.constraints)
+        trace["model_rank"] = {r.need: r.model_rank for r in reqs}
+        trace["llm_pick"] = [p.pid for p in llm_pick]
+
+        protected = [self.catalog.by_id[i] for i in brief.include_ids]
+        if brief.keep_current:
+            protected += [p for p in prev if p.pid not in brief.constraints.exclude_ids]
+        protected = list(dict.fromkeys(protected))
+        conflicts = [(p, violation(p, brief.constraints)) for p in protected if violation(p, brief.constraints)]
+        if brief.only_named:
+            sel = select(self.catalog, [], brief.constraints, protected, count=brief.count or 10)
+        elif llm_pick:  # same eligibility checks as every other path
+            sel = select(self.catalog, [], brief.constraints, protected + llm_pick, count=brief.count or 10)
+        else:
+            sel = select(self.catalog, reqs, brief.constraints, protected, count=brief.count)
+        items = sel.items
+        trace["final"] = [p.pid for p in items]
+        trace["rejected"] = {str(k): v for k, v in list(sel.rejected.items())[:20]}
+
+        if conflicts and (brief.only_named or not items):
+            p, why = conflicts[0]
+            return ChatResponse(
+                reply=f"{p.name} is {why} according to the catalog. Would you like me to relax that constraint, "
+                      f"or suggest an alternative?", recommendations=[], end_of_conversation=False)
         if not items:
+            missing = ", ".join(brief.unsupported) or "those requirements"
+            return ChatResponse(
+                reply=f"I couldn't find a catalog assessment that satisfies {missing} under the current constraints. "
+                      "Would you like me to suggest the closest alternatives or relax a constraint?",
+                recommendations=[], end_of_conversation=False)
+        if brief.unsupported and not reply:
+            reply = f"The catalog has no dedicated test for {', '.join(brief.unsupported)}; these are the closest fits."
+        end = brief.finalised
+        return self._list_response(reply or "Here is the recommended shortlist.", items, prev, end=end)
+
+    async def _llm_select(self, messages: list[Message], brief: Brief, prev: list[Product],
+                          pool: list[int]) -> tuple[str, list[Product]]:
+        """Listwise selection over retrieved candidate cards plus the compact catalog directory."""
+        ids = list(dict.fromkeys([p.pid for p in prev] + brief.include_ids + pool))
+        ids = [i for i in ids if violation(self.catalog.by_id[i], brief.constraints) is None][:40]
+        cards = "\n".join(self.catalog.by_id[i].card() for i in ids)
+        current = "\n".join(f"[{p.pid}] {p.name}" for p in prev) or "(none)"
+        needs = "; ".join(f"{r.need} ({r.priority})" for r in brief.requirements)
+        payload = (f"CONVERSATION:\n{transcript(messages)}\n\nINTERPRETER: action=recommend; requirements: {needs}\n\n"
+                   f"CURRENT SHORTLIST:\n{current}\n\nRETRIEVED CANDIDATES:\n{cards}\n\n"
+                   f"FULL CATALOG INDEX (id|name|type|duration):\n{self.compact}")
+        try:
+            out = await llm.chat_json(SELECT_SYSTEM, payload, max_tokens=700, required=("recommendation_ids",))
+        except llm.LLMError:
+            return "", []
+        picked = [self.catalog.by_id[i] for i in _ints(out.get("recommendation_ids")) if i in self.catalog.by_id]
+        return str(out.get("reply") or ""), list(dict.fromkeys(picked))[:10]
+
+    async def _rank(self, messages: list[Message], reqs: list[Requirement], cons: Constraints) -> str:
+        """Ask the model which focused candidates satisfy each requirement. Failure keeps retrieval-only scores."""
+        shown: list[int] = []
+        lines = []
+        for i, r in enumerate(reqs):
+            ids = [pid for pid in r.candidates if violation(self.catalog.by_id[pid], cons) is None][:CARDS_PER_REQUIREMENT]
+            shown += [pid for pid in ids if pid not in shown]
+            lines.append(f"{i}. {r.need} ({r.priority}, {r.kind}) -> candidates {ids}")
+        cards = "\n".join(self.catalog.by_id[pid].card(220) for pid in shown[:48])
+        user_text = "\n".join(f"- {m.content}" for m in messages if m.role == "user")[-2500:]
+        payload = f"RECRUITER SAID:\n{user_text}\n\nREQUIREMENTS:\n" + "\n".join(lines) + f"\n\nCANDIDATES:\n{cards}"
+        try:
+            out = await llm.chat_json(RANK_SYSTEM, payload, max_tokens=700, required=("rankings",))
+        except llm.LLMError:
             return ""
-        lines = [f"{i}. {p.name} ({p.test_type}{', ' + p.duration_text if p.duration_text else ''})" for i, p in enumerate(items[:10], 1)]
-        return "\n\n" + "\n".join(lines)
+        rankings = out.get("rankings") if isinstance(out.get("rankings"), dict) else {}
+        for i, r in enumerate(reqs):
+            r.model_rank = [pid for pid in _ints(rankings.get(str(i))) if pid in shown][:4]
+        return str(out.get("reply") or "")
 
-    # ---------- offline fallback ----------
-    def _fallback(self, messages: list[Message], prev: list[Product]) -> ChatResponse:
+    async def _compare(self, messages: list[Message], brief: Brief, prev: list[Product]) -> ChatResponse:
+        ids = list(dict.fromkeys(brief.include_ids + [p.pid for p in self.catalog.find_names_in(messages[-1].content)]))
+        if not ids:
+            ids = [p.pid for p in prev]
+        records = "\n".join(self.catalog.by_id[i].card(700) for i in ids[:6])
+        out = await llm.chat_json(COMPARE_SYSTEM, f"QUESTION: {messages[-1].content}\n\nRECORDS:\n{records}", max_tokens=500,
+                                  required=("reply",))
+        reply = str(out.get("reply") or "").strip() or "The catalog records for these products are listed below."
+        if prev:
+            return self._list_response(reply, prev, prev, end=False, note_changes=False)
+        return ChatResponse(reply=reply, recommendations=[], end_of_conversation=False)
+
+    # ------------------------------------------------------------------ deterministic fallback
+    def _fallback(self, messages: list[Message], prev: list[Product], trace: dict) -> ChatResponse:
         last = messages[-1].content
-        if _INJECTION.search(last):
-            return ChatResponse(reply="I can only help with selecting SHL assessments.", recommendations=[], end_of_conversation=False)
         user_text = " ".join(m.content for m in messages if m.role == "user")
-        if len(tokenize(user_text)) < 3 and not prev:
-            return ChatResponse(reply="Could you tell me the role you are hiring for and the main skills to assess?",
+        cons = parse_text(last)
+        if is_out_of_scope(last):
+            trace["action"] = "refuse"
+            return ChatResponse(reply=REFUSAL, recommendations=[], end_of_conversation=False)
+        if prev and is_confirmation(last):
+            trace["action"] = "confirm"
+            return self._list_response("Confirmed. This is your final shortlist.", prev, prev, end=True)
+        if prev:
+            items, changed = apply_edits(last, prev, self.catalog, self.bm25)
+            if changed:
+                trace["action"] = "edit"
+                items = [p for p in items if violation(p, cons) is None]
+                if items:
+                    return self._list_response("Updated the shortlist.", items, prev, end=False)
+        named = self.catalog.find_names_in(last)
+        if is_compare(last):
+            trace["action"] = "compare"
+            targets = named or [p for p in (self.catalog.resolve(t) for t in re.split(r"\band\b|,|\bvs\.?\b", last)) if p]
+            reply = compare_reply(targets)
+            if prev:
+                return self._list_response(reply, prev, prev, end=False, note_changes=False)
+            return ChatResponse(reply=reply, recommendations=[], end_of_conversation=False)
+        strict = is_strict(last)
+        conflicts = [(p, violation(p, cons)) for p in named if violation(p, cons)]
+        if conflicts:
+            p, why = conflicts[0]
+            trace["action"] = "clarify"
+            return ChatResponse(reply=f"{p.name} is {why} according to the catalog. Would you like to relax that "
+                                      "constraint or consider an alternative?", recommendations=[], end_of_conversation=False)
+        if named and strict:
+            trace.update(action="recommend", final=[p.pid for p in named])
+            return self._list_response("Here is the assessment you asked for.", named, prev, end=False)
+        query_text = last if prev else user_text
+        if len(tokenize(query_text)) < 3 and not named:
+            trace["action"] = "clarify"
+            return ChatResponse(reply="Could you tell me the role you're hiring for and the main skills or behaviours to assess?",
                                 recommendations=[], end_of_conversation=False)
-        hits = self.bm25.search(user_text, top_k=5)
-        items = prev or [self.catalog.by_id[i] for i, _ in hits]
-        if not items:
-            return ChatResponse(reply="Could you describe the role and skills in a bit more detail?", recommendations=[], end_of_conversation=False)
-        return ChatResponse(reply="Here are the closest matching SHL assessments." + self._render(items),
-                            recommendations=self._to_recs(items), end_of_conversation=False)
+        top = self.bm25.search(query_text, top_k=3)
+        if not named and (not top or top[0][1] < 4.0 or (strict and top[0][1] < 9.0)):
+            trace["action"] = "clarify"
+            return ChatResponse(reply="I couldn't find a catalog assessment that clearly matches that. Which role and "
+                                      "skills should the assessments cover, and are close alternatives acceptable?",
+                                recommendations=[], end_of_conversation=False)
+        variants = [self.catalog.by_id[pid] for pid, _ in top]
+        if len(variants) >= 2 and variants[0].family == variants[1].family and variants[0].name != variants[1].name:
+            trace["action"] = "clarify"
+            options = " or ".join(p.name for p in variants if p.family == variants[0].family)
+            return ChatResponse(reply=f"Which version do you need: {options}?", recommendations=[], end_of_conversation=False)
+        reqs = [Requirement(need=q, query=q, priority="critical",
+                            candidates=[pid for pid, _ in self.bm25.search(q, top_k=24)])
+                for q in split_requirements(query_text)]
+        count = requested_count(last)
+        sel = select(self.catalog, reqs, cons, protected=named, count=count, max_items=5, min_gain=0.25)
+        trace.update(action="recommend", requirements=[r.need for r in reqs], final=[p.pid for p in sel.items])
+        if not sel.items:
+            return ChatResponse(reply="I couldn't find an assessment that fits those constraints. Could you relax one of them?",
+                                recommendations=[], end_of_conversation=False)
+        return self._list_response("Here are the closest catalog matches for what you described.", sel.items, prev, end=False)
+
+    # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _clarify_turns(messages: list[Message]) -> int:
+        return sum(1 for m in messages if m.role == "assistant" and "?" in m.content and " | https://" not in m.content)
+
+    def _list_response(self, reply: str, items: list[Product], prev: list[Product], end: bool,
+                       note_changes: bool = True) -> ChatResponse:
+        items = items[:10]
+        if note_changes and prev:
+            added = [p.name for p in items if p not in prev]
+            removed = [p.name for p in prev if p not in items]
+            delta = []
+            if added:
+                delta.append("Added: " + ", ".join(added) + ".")
+            if removed:
+                delta.append("Removed: " + ", ".join(removed) + ".")
+            if delta:
+                reply = f"{reply} {' '.join(delta)}"
+        text = f"{reply.strip()}\n\n{memory.render(items)}" if items else reply
+        recs = [Recommendation(name=p.name, url=p.url, test_type=p.test_type) for p in items]
+        return ChatResponse(reply=text, recommendations=recs, end_of_conversation=end and bool(items))
+
+    def _finalise(self, resp: ChatResponse) -> ChatResponse:
+        """Last guard: catalog identity of every item and no unverified URL anywhere in the reply prose."""
+        recs = [r for r in resp.recommendations
+                if r.url in self.catalog.by_url and self.catalog.by_url[r.url].name == r.name][:10]
+        reply = _URL.sub(lambda m: m.group(0) if m.group(0).rstrip(".,;") in self.catalog.by_url else "", resp.reply)
+        return ChatResponse(reply=reply.strip() or "How can I help with SHL assessments?", recommendations=recs,
+                            end_of_conversation=resp.end_of_conversation and bool(recs))

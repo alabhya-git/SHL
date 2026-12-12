@@ -17,40 +17,61 @@ class LLMError(RuntimeError):
     pass
 
 
-_IDS_RE = re.compile(r'"recommendation_ids"\s*:\s*\[([^\]]*)')
-_REPLY_RE = re.compile(r'"reply"\s*:\s*"((?:[^"\\]|\\.)*)')
-
-
-def salvage(text: str) -> dict[str, Any] | None:
-    """Recover fields from a truncated selection reply; ids are revalidated against the catalog later."""
-    m = _IDS_RE.search(text)
-    if not m:
+def repair_truncated(text: str) -> dict[str, Any] | None:
+    """Recover the longest valid prefix of a truncated JSON object by closing open strings/brackets."""
+    start = text.find("{")
+    if start < 0:
         return None
-    ids = [int(x) for x in re.findall(r"\d+", m.group(1))]
-    r = _REPLY_RE.search(text)
-    reply = r.group(1).rsplit(".", 1)[0] + "." if r and "." in r.group(1) else ""
-    return {"recommendation_ids": ids, "end_of_conversation": False, "reply": reply}
-
-
-def parse_json_object(text: str) -> dict[str, Any]:
-    """Return the first decodable JSON object in a model reply (tolerates surrounding prose)."""
-    decoder = json.JSONDecoder()
-    for i, ch in enumerate(text):
-        if ch == "{":
-            try:
-                obj, _ = decoder.raw_decode(text[i:])
-            except ValueError:
+    body = text[start:]
+    cuts = [i for i, ch in enumerate(body) if ch in ",]}\""][::-1][:300]
+    for cut in cuts:
+        candidate = body[: cut + 1] if body[cut] in "]}\"" else body[:cut]
+        stack, in_str, esc = [], False, False
+        for ch in candidate:
+            if in_str:
+                esc = (ch == "\\") and not esc
+                if ch == '"' and not esc:
+                    in_str = False
                 continue
-            if isinstance(obj, dict):
-                return obj
-    raise LLMError("no JSON object in reply")
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]" and stack:
+                stack.pop()
+        fixed = candidate + ('"' if in_str else "") + "".join(reversed(stack))
+        try:
+            obj = json.loads(fixed)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj:
+            return obj
+    return None
+
+
+def parse_json_object(text: str, required: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Decode the OUTERMOST JSON object (starting at the first '{'); repair it if truncated.
+
+    Never falls through to a nested object, and rejects replies missing required top-level keys.
+    """
+    start = text.find("{")
+    if start < 0:
+        raise LLMError("no JSON object in reply")
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text[start:])
+    except ValueError:
+        obj = repair_truncated(text[start:])
+    if not isinstance(obj, dict) or any(k not in obj for k in required):
+        raise LLMError("JSON reply missing required keys")
+    return obj
 
 
 def _headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {config.api_key()}"}
 
 
-async def chat_json(system: str, user: str, max_tokens: int = 900, timeout: float = config.LLM_TIMEOUT_S) -> dict[str, Any]:
+async def chat_json(system: str, user: str, max_tokens: int = 900, timeout: float = config.LLM_TIMEOUT_S,
+                    required: tuple[str, ...] = ()) -> dict[str, Any]:
     """Call the chat model and parse a single JSON object from its reply."""
     if not config.base_url():
         raise LLMError("no base url")
@@ -59,6 +80,9 @@ async def chat_json(system: str, user: str, max_tokens: int = 900, timeout: floa
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "max_tokens": max_tokens,
         "temperature": 0,
+        # Verified on the gateway: without this, hidden reasoning consumed up to 700 of 900 output
+        # tokens and truncated (or emptied) the JSON reply.
+        "reasoning_effort": "none",
     }
     last: Exception | None = None
     for attempt in range(2):
@@ -66,20 +90,18 @@ async def chat_json(system: str, user: str, max_tokens: int = 900, timeout: floa
             async with httpx.AsyncClient(timeout=timeout) as client:
                 r = await client.post(f"{config.base_url()}/chat/completions", headers=_headers(), json=body)
             r.raise_for_status()
-            text = r.json()["choices"][0]["message"]["content"] or ""
+            choice = r.json()["choices"][0]
+            text = choice["message"]["content"] or ""
             try:
-                return parse_json_object(text)
+                return parse_json_object(text, required)
             except LLMError:
-                salvaged = salvage(text)
-                if salvaged:
-                    log.warning("truncated reply salvaged (len=%d)", len(text))
-                    return salvaged
+                log.warning("unparseable reply: finish=%s len=%d head=%.80r", choice.get("finish_reason"), len(text), text)
                 raise
         except (httpx.HTTPError, KeyError, ValueError, LLMError) as exc:
             last = exc
             log.warning("chat attempt %d failed: %s", attempt + 1, type(exc).__name__)
-            if isinstance(exc, httpx.TimeoutException):
-                break
+            if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+                break  # gateway unreachable or slow: retrying would only burn the request deadline
     raise LLMError(str(last))
 
 

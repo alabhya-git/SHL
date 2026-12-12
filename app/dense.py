@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from . import config
@@ -17,9 +20,11 @@ class DenseIndex:
             from chromadb.config import Settings
 
             if config.INDEX_DIR.exists():
-                client = chromadb.PersistentClient(
-                    path=str(config.INDEX_DIR), settings=Settings(anonymized_telemetry=False)
-                )
+                # Chroma writes to its directory when opened; work on a private copy so the committed,
+                # reproducible index is never mutated (and a read-only filesystem still works).
+                work = Path(tempfile.mkdtemp(prefix="shl-chroma-")) / "chroma"
+                shutil.copytree(config.INDEX_DIR, work)
+                client = chromadb.PersistentClient(path=str(work), settings=Settings(anonymized_telemetry=False))
                 self.collection = client.get_collection(config.COLLECTION)
                 log.info("dense index loaded: %d records", self.collection.count())
         except Exception as exc:  # index is optional: BM25 keeps working

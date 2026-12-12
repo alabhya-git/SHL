@@ -24,6 +24,7 @@ _DURATION_RE = re.compile(r"(\d+)")
 @dataclass(frozen=True)
 class Product:
     pid: int
+    entity_id: int
     name: str
     url: str
     description: str
@@ -39,6 +40,13 @@ class Product:
     @property
     def is_report(self) -> bool:
         return "report" in self.name.lower()
+
+    @property
+    def family(self) -> str:
+        """Variant-insensitive family key: drops parentheticals, versions and 'New' markers."""
+        base = re.sub(r"\([^)]*\)", " ", self.name.lower())
+        base = re.sub(r"\b(new|v?\d+(\.\d+)*)\b", " ", base)
+        return " ".join(re.findall(r"[a-z+#]+", base))
 
     def compact(self) -> str:
         dur = f"{self.duration_min}m" if self.duration_min else "-"
@@ -76,6 +84,26 @@ class Catalog:
     def __len__(self) -> int:
         return len(self.products)
 
+    def resolve(self, ref: str | int) -> Product | None:
+        """Resolve a model- or user-supplied reference (id, exact name, URL, or close name) to a product."""
+        if isinstance(ref, int) or (isinstance(ref, str) and ref.strip().isdigit()):
+            return self.by_id.get(int(ref))
+        key = str(ref).strip().lower()
+        if not key:
+            return None
+        if key in self.by_name:
+            return self.by_name[key]
+        if key.rstrip("/") + "/" in self.by_url:
+            return self.by_url[key.rstrip("/") + "/"]
+        q = set(re.findall(r"[a-z0-9+#]+", key))
+        best, best_score = None, 0.0
+        for p in self.products:
+            n = set(re.findall(r"[a-z0-9+#]+", p.name.lower()))
+            score = len(q & n) / len(q | n) if q | n else 0.0
+            if score > best_score:
+                best, best_score = p, score
+        return best if best_score >= 0.6 else None
+
     def find_names_in(self, text: str) -> list[Product]:
         """Exact catalog names mentioned verbatim in a text (longest first, non-overlapping)."""
         low = text.lower()
@@ -99,6 +127,7 @@ def load_catalog() -> Catalog:
         products.append(
             Product(
                 pid=i,
+                entity_id=int(item.get("entity_id") or -1),
                 name=item["name"].strip(),
                 url=item["link"].strip(),
                 description=(item.get("description") or "").strip(),
