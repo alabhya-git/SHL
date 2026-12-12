@@ -89,8 +89,9 @@ def balance(text: str, picks: list[Product], menu: list[Product]) -> list[Produc
     item. Never apply broad-role defaults to edits or narrow requests.
     """
     t = text.lower()
-    if not picks or re.search(r"\b(only|just|solely|strictly|exclude|without|avoid|no|don't|not|instead)\b"
-                               r"(?! work experience)", t):
+    restrictions = re.sub(r"\b(no|without) (?:prior |previous |relevant |work |professional )*experience\b", "", t)
+    if not picks or re.search(r"\b(only|just|solely|strictly|exclude|without|avoid|no|don't|not|instead|"
+                               r"except|limited to|nothing else|single|one test|one assessment)\b", restrictions):
         return picks
     score = {p: 1 / (i + 1) for i, p in enumerate(picks)}
 
@@ -109,16 +110,16 @@ def balance(text: str, picks: list[Product], menu: list[Product]) -> list[Produc
                     if tool in p.name.lower() and "S" in p.test_type:
                         score[p] *= .18
     if re.search(r"\b(hiring|hire|screen\w*|selection|battery|audit|re-?skill|recruit\w*|engineer\w*)\b", t):
-        boost("occupational personality questionnaire opq32r", .29)
-    if re.search(r"cognitive|general ability|senior engineer|senior .*developer", t):
+        boost("occupational personality questionnaire opq32r", .34)
+    if re.search(r"cognitive|general ability|senior\b.{0,50}\b(engineer|developer|architect|programmer)", t):
         boost("shl verify interactive g+", .30)
     if "numerical reasoning" in t:
         boost("shl verify interactive – numerical reasoning", .8)
     if re.search(r"analyst|analytics|quantitative|data science", t):
         boost("basic statistics", .36)
-    if re.search(r"benchmar[k]|competency framework", t):
+    if re.search(r"benchmark|competency framework", t):
         boost("opq universal competency report 2.0", .6)
-    if "leadership" in t and re.search(r"selection|benchmar[k]|feedback|profil", t):
+    if "leadership" in t and re.search(r"selection|benchmark|feedback|profil", t):
         boost("opq leadership report", .6)
     if re.search(r"networking|network engineer|tcp/ip", t):
         boost("networking and implementation", .6)
@@ -126,6 +127,14 @@ def balance(text: str, picks: list[Product], menu: list[Product]) -> list[Produc
         boost("linux programming (general)", .34)
     if re.search(r"phone|inbound calls|outbound calls", t) and re.search(r"customer|service|support", t):
         boost("customer service phone simulation", .55)
+    # Prefer job-focused solutions whose title agrees with both level and channel.
+    if re.search(r"entry[- ]level|junior|trainee", t):
+        normalized = t.replace("centre", "center").replace("call center", "contact center")
+        for p in menu:
+            title = p.name.lower()
+            if "entry level" in title and any(channel in normalized and channel in title
+                    for channel in ("contact center", "retail", "banking", "hospitality", "sales")):
+                score[p] = score.get(p, 0) + .42
     if re.search(r"reliab|dependab|safety|sensitive records|patient records", t):
         boost("dependability and safety instrument (dsi)", .46)
     if re.search(r"\bsafety\b|industrial hazard", t):

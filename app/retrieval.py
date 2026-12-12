@@ -56,7 +56,7 @@ class RetrievalResult:
 
 
 class HybridRetriever:
-    """Default configuration (RRF, k=60, equal weights) is the one selected by eval/fusion_experiment.py."""
+    """Fuse independent lexical and dense rankings for each requirement with equal weights by default."""
 
     def __init__(self, catalog: Catalog, bm25: BM25Index, dense: DenseIndex, rrf_k: int = 60,
                  weights: tuple[float, float] = (1.0, 1.0), depth: int = 24) -> None:

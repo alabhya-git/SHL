@@ -1,79 +1,38 @@
-# Approach
+# SHL assessment recommender
 
-## Framing
-The evaluator's simulated recruiter stops at the first committed shortlist and scores Recall@5. It also
-hard-gates the schema, catalog-only URLs, 8 turns and 30 s per call. So the agent should commit early
-with a well-covered list, never emit anything outside the catalog, and never fail a request.
+## Design
 
-## Pipeline (stateless; rebuilt from the history on every call)
-```
-history -> scope pre-check -> interpreter (Haiku, JSON) -> policy guards
-        -> per-requirement hybrid retrieval (BM25 + Chroma dense, RRF) -> protected round-robin pool
-        -> listwise selector (Haiku, ids only) -> shared eligibility check -> grounded response
-```
-- **Interpreter** (`prompts.py`): reads the transcript, the current shortlist and a names-only catalog directory.
-  The directory gives it product identities so it can resolve "the OPQ" or "the second one" and spot
-  unsupported skills. It returns an action (clarify/recommend/compare/confirm/refuse) plus typed
-  requirements (need, query, priority, kind), explicit include/exclude ids, duration, language,
-  excluded test types, count and `only_named`.
-- **Clarification**: the prompt allows a question only when the answer changes the list. Examples are
-  purpose for broad audiences, regional variants, priorities in long JDs, unsupported skills and
-  constraint conflicts. Code caps clarification at one round and forces a commit by user turn 5.
-- **Retrieval** (`bm25.py`, `dense.py`, `retrieval.py`): for each requirement, field-weighted BM25
-  (name ×4) and `text-embedding-3-small` vectors in an embedded Chroma index. The two are fused with
-  RRF (k=60). The pool is merged round-robin by rank so a minor skill is never crowded out.
-- **Selection**: Haiku picks catalog ids from up to 40 eligible retrieved cards plus a compact catalog
-  index. If that call fails, a deterministic xQuAD-style coverage selector (`selection.py`) takes over.
-  It combines retrieval evidence with per-requirement model judgments, covers critical needs first and
-  penalises near-duplicate variants.
-- **Grounding** (`constraints.py`, `agent._finalise`): every path goes through one `violation()` check:
-  exclusions, excluded types, per-test and total time (unknown durations fail strict limits) and
-  language. This covers the model's picks, protected/kept items, confirmations and the fallback.
-  Names, URLs and types always come from the catalog. Any URL in the reply prose that isn't in the
-  catalog is stripped. An empty selection returns an honest message, never arbitrary pool items.
-- **Memory** (`memory.py`): shortlists are rendered as `n. name | type | duration | url`, and the next
-  turn recovers them by URL (with a longest-exact-name fallback). Tested on all 377 products, multi-item
-  lists and prefix names such as "Graduate Scenarios" vs "Graduate Scenarios Profile Report".
-- **Fallback** (`fallback.py`): deterministic rules handle scope/injection refusal, confirmations,
-  ordinal/named add/drop/swap, catalog-only comparisons, strict "only X" requests, named-product
-  conflicts, requested counts, variant questions, and clarifying when the lexical match is weak.
+The first shortlist must stand on its own. A recruiter may later ask for a shorter test or a different skill, but a first-response evaluation cannot observe that correction. I therefore score the first commitment twice, once against the first published shortlist and once against the last.
 
-## Reliability findings
-- Haiku spent hidden reasoning tokens (700 of 900) and returned truncated or empty JSON. Setting
-  `reasoning_effort: "none"` (checked on the gateway) brought that to 0.
-- The JSON parser decodes only the outermost object and repairs truncation. It rejects replies missing
-  the required top-level keys instead of silently using a nested object.
-- Chroma writes to its directory when opened, so the service opens a temporary copy of the committed index.
-- Connection errors aren't retried. There's a 24 s request deadline, and `/health` never touches the network.
+The service reconstructs its state on every request. It reads the most recent numbered list by catalogue URL, with longest-name matching as a fallback. This makes an edit such as "replace the second one" possible even when only the assistant's text is replayed. The service keeps no session store.
 
-## Evaluation (measured; `python -m eval.run_eval`)
-I replay the public user turns, score the first committed list (Recall@5) against the sample's first and
-final tables, and attribute each miss to *retrieval* (not in any requirement's candidates) or *ranking*.
+The agent rejects injection attempts and out-of-scope requests. It asks about uncertainties that materially change the shortlist, such as the region of a spoken-language assessment, the purpose of a leadership programme, or conflicting language requirements. Deterministic questions can use the first two user turns. The interpreter gets a directory of catalogue titles and types, conversation history and the current list. It returns a structured action, separate needs, priorities, named products and constraints.
 
-| Version | R@5 first labels | R@5 final labels | P95 |
-|---|---|---|---|
-| v1 baseline (LLM selector, no shared eligibility) | 0.562 | 0.485 | 9.7 s |
-| v2 interpreter + coverage selector (reasoning tokens truncating JSON) | 0.347 | 0.372 | 14.7 s |
-| v2 + `reasoning_effort:none` + strict parser | 0.418 | 0.484 | 11.6 s |
-| v2 + listwise selector restored, shared eligibility | 0.535 | 0.495 | 7.2 s |
-| **final: + one clarification round** | **0.575** | **0.535** | **6.0 s** |
+## Retrieval and ranking
 
-Final misses: 11 retrieval and 11 ranking. Candidate Recall@24 against the final labels is 0.71, so
-retrieval is now the main ceiling. The deterministic coverage selector scored lower than listwise
-selection by Haiku, so it is kept only as the fallback.
+1. Each need gets a short search phrase. For an open first request, a small vocabulary of job-related concepts adds searches that the interpreter may omit. Examples include statistics for quantitative work and dependability for safety-sensitive roles.
+2. Field-weighted BM25 rewards precise skill names. Chroma supplies semantic neighbours from the committed text-embedding-3-small index. Equal-weight reciprocal rank fusion with k=60 combines their rankings per query. Round-robin merging gives each need a chance to contribute before another gets a second candidate. The retrieval pool holds up to 80 items.
+3. The selector sees eligible cards with catalogue IDs, short descriptions, durations, levels and language samples. Its outputs must belong to that menu. For open initial requests, a transparent second pass combines reciprocal model rank with hand-tuned product preferences for distinct capabilities. For instance a quick screen favours short knowledge checks over long simulations. These preferences can promote an eligible item the model omitted. The adjustment is skipped for edits, fixed counts, explicit product inclusions and total time budgets.
+4. Selection applies exclusions, language and timing constraints. The service constructs product names, types and URLs from catalogue records. If the selector returns an empty list, the agent can ask about alternatives. If the call fails, a requirement-level ranking and greedy coverage selector provide a recovery path. If interpretation fails, lexical retrieval and deterministic conversation rules remain available.
 
-Independent probe suite (`planning/probes.py`, 16 strict scenarios), offline fallback only:
-**12/16** (the first version passed 1/16). Tests: 21 offline pytest cases (contract, malformed input,
-memory round-trip, eligibility, fallback rules, JSON repair). The official validator reports READY.
+## Evaluation
 
-## Limitations / not done
-- Not run, for lack of time: the fusion grid (RRF k / weights / score fusion), Microsoft-Decision-1,
-  the closed-loop simulator in `eval/run_eval.py --mode sim`, and the probe suite with the model online.
-- The replay doesn't adapt to the agent's questions, which penalises clarifying, as in C5/C7.
-- Recurring misses: complementary items (general ability, personality, report products) and
-  spoken-language variants.
+Run `python -m eval.run_eval --mode replay` for fixed user turns or `--mode sim` for a model answering clarifications from the public user facts. Each run stops at the first nonempty shortlist. Scores are macro means of unique URL overlap in the first five divided by each reference set size. Later edits can change the target, and some lists contain more than five products.
 
-## AI tools
-Claude Code (Claude Opus) wrote and debugged the code. Codex produced the research-based implementation
-plan (`planning/`) and independently reviewed the code. Its review found the memory-reconstruction
-bug, the validation bypass, the fallback probe failures and the nested-JSON parsing bug, all fixed above.
+| Public development run | First labels | Final labels | P95 per turn |
+|---|---:|---:|---:|
+| Initial listwise implementation | 0.562 | 0.485 | 9.7 s |
+| Parser fix, listwise ranking and one clarification | 0.575 | 0.535 | 6.0 s |
+| Targeted clarification and product guidance | 0.697 | 0.679 | 9.97 s |
+| Expanded retrieval and bounded menu | 0.650 | 0.649 | 10.22 s |
+| Added job-specific ranking preferences | 0.922 | 0.852 | 7.86 s |
+| Final replay with level and channel matching | 0.967 | 0.897 | 5.80 s |
+| Final simulated recruiter | 0.907 | 0.823 | 9.68 s |
+
+The larger menu alone reduced first-list recall. In the final replay the eligible menu contained every final reference item, yet six items missed the first five. That separates ranking errors from retrieval gaps. The simulated run lost ground on the bilingual administration and multi-skill engineering requests. These are successive development runs on ten examples, with several changes between runs. They are neither isolated causal estimates nor held-out scores. The hand-tuned vocabulary and weights may overgeneralise to unfamiliar jobs. I would next test unseen paraphrases, exclusions, and role changes, then vary fusion weights with the ranking policy fixed.
+
+## Reliability and AI assistance
+
+Hidden reasoning consumed much of the gateway output budget in early experiments. Setting reasoning effort to none and validating the outer JSON object's required fields reduced empty or malformed responses. The model path has a 24-second deadline. Startup uses a temporary copy of the embedded index and needs no gateway call. The offline test suite covers the API, memory, fallback, constraints and ranking guards.
+
+Claude Code built the initial service and debugged gateway handling. Codex helped plan, review and implement clarification, retrieval, selection, validation and evaluation changes. A shared pipeline write-up suggested short queries, complementary searches and a larger candidate pool.

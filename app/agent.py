@@ -245,7 +245,8 @@ class Agent:
             return "", None
         picked = [self.catalog.by_id[i] for i in _ints(out.get("recommendation_ids")) if i in ids]
         picked = list(dict.fromkeys(picked))[:10]
-        if not prev and not brief.count and not brief.only_named and not brief.include_ids:
+        if (not prev and not brief.count and not brief.only_named and not brief.include_ids
+                and brief.constraints.max_total is None):
             picked = balance(text, picked, [self.catalog.by_id[i] for i in ids])
         return str(out.get("reply") or ""), picked
 

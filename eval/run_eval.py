@@ -8,7 +8,7 @@ Modes
 
 The first committed shortlist is scored with Recall@5 against the sample's first and final labelled
 tables. For each relevant product the failure stage is recorded:
-  retrieval  - not in any requirement's candidate list
+  retrieval  - missing from the eligible selector menu when one was constructed
   ranking    - retrieved but not selected into the top five
 Usage: python -m eval.run_eval [--mode replay|sim] [--out eval/results_replay.json]
 """
