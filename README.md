@@ -50,3 +50,27 @@ OPENAI_API_KEY=dummy PORT=8000 <your start command> &
 ```
 
 Run the full Docker check at least once before submitting.
+
+---
+
+## This implementation
+
+Stateless FastAPI service: LLM interpreter, then per-requirement hybrid retrieval (field-weighted BM25 + Chroma dense
+search, fused with RRF), then an LLM selector that returns catalog ids, then deterministic grounding. See [APPROACH.md](APPROACH.md).
+
+```
+app/        main.py (API) · agent.py (policy) · retrieval.py (hybrid + RRF) · bm25.py · dense.py · catalog.py · llm.py · prompts.py · schemas.py
+index/      committed embedded-Chroma index (text-embedding-3-small, 1536-d)
+scripts/    build_index.py (rebuild index) · validate_submission.sh (official)
+eval/       run_eval.py (replays sample_cases, Recall@5, latency)
+tests/      offline API/contract tests
+```
+
+```bash
+pip install -r requirements.txt
+export OPENAI_API_KEY=... OPENAI_BASE_URL=... PORT=8000
+python scripts/build_index.py            # optional: rebuild index/chroma
+uvicorn app.main:app --port $PORT        # run the service
+python -m pytest -q tests                # offline tests
+python -m eval.run_eval                  # public-case evaluation (uses the API)
+```

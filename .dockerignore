@@ -5,3 +5,9 @@ venv
 __pycache__
 *.pyc
 .validate_logs
+llm_api.json
+*.pdf
+__pycache__
+.pytest_cache
+tests
+eval

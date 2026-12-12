@@ -4,3 +4,9 @@ __pycache__/
 .venv/
 venv/
 .validate_logs/
+.env
+llm_api.json
+*.pdf
+__pycache__/
+.pytest_cache/
+eval/results*.json
