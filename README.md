@@ -1,76 +1,52 @@
-# SHL Assessment Recommender: Starter Repo
+# Conversational SHL Assessment Recommender
 
-Starter repository for the **Conversational SHL Assessment Recommender** assignment. Read the assignment PDF for the problem statement, and **[CONTRACT.md](CONTRACT.md)** for the rules your submission must follow.
+A stateless FastAPI service for selecting, comparing and refining assessments from the supplied 377-product catalogue. It combines BM25 and Chroma retrieval, reciprocal rank fusion, a model-based selector and explicit eligibility checks. [Design and evaluation](APPROACH.md) explains which changes improved the first shortlist.
 
-## What's here
+## Run locally
 
+Set `OPENAI_API_KEY` and `OPENAI_BASE_URL` in your shell for the assignment gateway. The service reads `PORT` at container startup. The committed Chroma index is ready to use.
+
+```bash
+docker build -t shl-recommender .
+docker run --rm -p 8000:8000 -e PORT=8000 -e OPENAI_API_KEY -e OPENAI_BASE_URL shl-recommender
 ```
-.env.example                    # the only env vars you get: OPENAI_API_KEY, OPENAI_BASE_URL, PORT
-CONTRACT.md                     # repo layout, runtime rules, API schema, limits
-data/shl_product_catalog.json   # the SHL product catalog
-sample_cases/                   # sample conversations (C1–C10)
-scripts/validate_submission.sh  # run before submitting
+
+For a Python environment, install the dependencies and run the same service from the repository root.
+
+```bash
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-## Getting started
+## Try a conversation
 
-1. Use this repo as your starting point (fork it or copy it into a fresh repo).
-2. `cp .env.example .env` and fill in your own key and base URL for local development.
-3. Build your service anywhere in the repo, plus a `Dockerfile` at the root, following [CONTRACT.md](CONTRACT.md).
-4. Run the validator until it reports **READY**.
-5. Push, and submit your repository URL.
+```bash
+curl http://localhost:8000/health
+curl -X POST http://localhost:8000/chat -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"I need a short SQL knowledge test for junior analysts."}]}'
+```
 
-`sample_cases/` shows example conversations; use them to test your agent's behaviour.
+For follow-ups, append the returned `reply` as an assistant message and then the next user message. Send the complete history each time. See [the API contract](CONTRACT.md) for the response schema.
 
-## Models you can use
-
-These models are enabled on the OpenAI-compatible endpoint at `OPENAI_BASE_URL`. Use the exact model IDs below:
-
-| Model ID | Use |
-|----------|-----|
-| `claude-haiku-5.5` | Chat / LLM |
-| `azure_ai/Microsoft-Decision-1` | Decision model |
-| `text-embedding-3-small` | Embeddings (the only embedding model allowed) |
-
-Use only these models. Calls to any other model may fail.
-
-## Validating your submission
+## Verify
 
 ```bash
 ./scripts/validate_submission.sh
+python -m pip install pytest
+python -m pytest -q tests
+python -m eval.run_eval --mode replay
+python -m eval.run_eval --mode sim
 ```
 
-Requires `docker`, `curl` and `jq` (plus `sqlite3` or `python3` if you commit a Chroma index). It makes no LLM calls, so it costs nothing. It checks the contract only, not the quality of your agent.
+The validator requires Docker, curl, jq, Bash and SQLite or Python. The tests work offline. Both evaluation modes use gateway credits and report URL-based Recall@5 on the ten public cases. Replay sends scripted user turns. Simulation answers clarification questions from available user facts. Each stops at the first nonempty list.
 
-To iterate faster without Docker, start your server locally **with a dummy key** and point the validator at it:
+| Public development run | First reference | Final reference | P95 latency |
+|---|---:|---:|---:|
+| Replay | 0.967 | 0.897 | 5.80 s |
+| Simulated recruiter | 0.907 | 0.823 | 9.68 s |
 
-```bash
-OPENAI_API_KEY=dummy PORT=8000 <your start command> &
-./scripts/validate_submission.sh --url http://localhost:8000
-```
+These examples informed ranking choices. Scores may vary on new requests or repeated runs.
 
-Run the full Docker check at least once before submitting.
+## Catalogue and index
 
----
-
-## This implementation
-
-Stateless FastAPI service: LLM interpreter, then per-requirement hybrid retrieval (field-weighted BM25 + Chroma dense
-search, fused with RRF), then an LLM selector that returns catalog ids, then deterministic grounding. See [APPROACH.md](APPROACH.md).
-
-```
-app/        main.py (API) · agent.py (policy) · retrieval.py (hybrid + RRF) · bm25.py · dense.py · catalog.py · llm.py · prompts.py · schemas.py
-index/      committed embedded-Chroma index (text-embedding-3-small, 1536-d)
-scripts/    build_index.py (rebuild index) · validate_submission.sh (official)
-eval/       run_eval.py (replays sample_cases, Recall@5, latency)
-tests/      offline API/contract tests
-```
-
-```bash
-pip install -r requirements.txt
-export OPENAI_API_KEY=... OPENAI_BASE_URL=... PORT=8000
-python scripts/build_index.py            # optional: rebuild index/chroma
-uvicorn app.main:app --port $PORT        # run the service
-python -m pytest -q tests                # offline tests
-python -m eval.run_eval                  # public-case evaluation (uses the API)
-```
+The application uses `claude-haiku-5.5` and `text-embedding-3-small`. To regenerate the embedded Chroma directory from [the supplied catalogue](data/shl_product_catalog.json), run `python scripts/build_index.py` with gateway credentials set. Index rebuilding consumes embedding credits. If the dense index is unavailable, the service can still search with BM25.
